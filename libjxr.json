@@ -1,6 +1,6 @@
 {
     "name": "libjxr",
-    "version": "1.0.3",
+    "version": "1.0.4",
     "description": "JPEG XR (HD Photo) decoder",
     "filters": [
         "jxrdec"
