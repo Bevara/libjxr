@@ -1,6 +1,6 @@
 {
     "name": "libjxr",
-    "version": "1.0.2",
+    "version": "1.0.3",
     "description": "JPEG XR (HD Photo) decoder",
     "filters": [
         "jxrdec"
@@ -29,7 +29,8 @@
         "mm_solver_1.0.6",
         "mm_solver_1.0.7",
         "mm_solver_1.0.8",
-        "mm_solver_1.0.9"
+        "mm_solver_1.0.9",
+        "mm_solver_1.0.10"
     ],
     "patents": {
         "status": "royalty-free",

@@ -13,7 +13,16 @@
 
 #include <stddef.h>
 
-/* Decodes a whole JPEG XR file to a tightly packed 24-bit RGB buffer.
+/* Decodes a whole JPEG XR file to a tightly packed 24-bit RGB buffer, whatever
+ * its pixel format:
+ *
+ * - grey is replicated over the three channels;
+ * - CMYK is turned into RGB without a profile, R = (1 - C)(1 - K) and so on;
+ * - an alpha channel is blended on white, as the picture would show on a white
+ *   page (the colours of a premultiplied format are already scaled by it);
+ * - 16-bit, fixed-point, half and floating-point samples are brought to 8
+ *   bits, the last three by jxrlib's own converter;
+ * - an embedded ICC profile is ignored.
  *
  * On success returns 0, stores a buffer allocated with malloc() in *out (the
  * caller releases it with jxr_decode_free) and its dimensions in *width and
@@ -24,10 +33,15 @@ int jxr_decode_rgb(const unsigned char *data, size_t size,
 
 void jxr_decode_free(unsigned char *buffer);
 
+/* To be called by the C library's assertion handler: jxrlib asserts on some
+ * damaged files, and the picture should be refused rather than the module
+ * aborted. Returns when no picture is being read. */
+void jxr_assertion_failed(void);
+
 #define JXR_DEC_OK              0
 #define JXR_DEC_ERR_MEMORY     -1
 #define JXR_DEC_ERR_BITSTREAM  -2   /* not a JPEG XR file, or a broken one */
-#define JXR_DEC_ERR_PIXFMT     -3   /* no conversion path to 24bpp RGB */
+#define JXR_DEC_ERR_PIXFMT     -3   /* five colours or more: no meaning without their profile */
 #define JXR_DEC_ERR_DECODE     -4   /* the image data itself failed to decode */
 
 #endif

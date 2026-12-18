@@ -6,19 +6,248 @@
 /* jxrlib's headers only compile with __ANSI__ defined: without it, and off
  * Windows, guiddef.h expands FAR to the 16-bit "_far" keyword and every
  * DEFINE_GUID declaration becomes a syntax error. The library itself is built
- * with the same define. The headers still publish real typedefs for
- * PKImageDecode & co - the macro forms only exist inside the struct bodies, so
- * they can refer to themselves, and are undefined again just before the
- * closing brace. */
+ * with the same define. */
 #define __ANSI__ 1
 #define DISABLE_PERF_MEASUREMENT 1
 
+#include <setjmp.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include <JXRGlue.h>
 
 #include "jxr_decode.h"
+
+/* (a size that a 32-bit address space could not hold anyway) */
+#define JXR_MAX_PIXELS (256u * 1024 * 1024)
+
+typedef struct
+{
+	PKFactory *factory;
+	struct WMPStream *stream;
+	PKImageDecode *decoder;
+	PKPixelInfo info;
+	unsigned int width, height;
+	int colours;       /* 1 grey, 3 RGB, 4 CMYK */
+	int alpha;         /* 1 when an opacity follows the colours of each pixel */
+	int premultiplied; /* the colours are multiplied by it already */
+	/* kept here rather than on the stack, so that an assertion that unwinds
+	 * the decoder does not lose them */
+	unsigned char *scratch, *rgb;
+} Reader;
+
+static void reader_close(Reader *r)
+{
+	if (r->decoder)
+		r->decoder->Release(&r->decoder);
+	else if (r->stream)
+		r->stream->Close(&r->stream);
+	if (r->factory)
+		r->factory->Release(&r->factory);
+}
+
+static int reader_open(Reader *r, const unsigned char *data, size_t size)
+{
+	I32 w = 0, h = 0;
+
+	if (PKCreateFactory(&r->factory, PK_SDK_VERSION) != WMP_errSuccess)
+		return JXR_DEC_ERR_MEMORY;
+	/* the stream only borrows the caller's bytes; nothing here outlives the call */
+	if (r->factory->CreateStreamFromMemory(&r->stream, (void *)data, size) != WMP_errSuccess || PKImageDecode_Create_WMP(&r->decoder) != WMP_errSuccess)
+		return JXR_DEC_ERR_MEMORY;
+	if (r->decoder->Initialize(r->decoder, r->stream) != WMP_errSuccess)
+		return JXR_DEC_ERR_BITSTREAM;
+	if (r->decoder->GetSize(r->decoder, &w, &h) != WMP_errSuccess || w <= 0 || h <= 0 || (unsigned)w > JXR_MAX_PIXELS / (unsigned)h)
+		return JXR_DEC_ERR_BITSTREAM;
+	r->info.pGUIDPixFmt = &r->decoder->guidPixFormat;
+	if (PixelFormatLookup(&r->info, LOOKUP_FORWARD) != WMP_errSuccess)
+		return JXR_DEC_ERR_PIXFMT;
+
+	r->width = (unsigned int)w;
+	r->height = (unsigned int)h;
+	r->alpha = !!(r->info.grBit & PK_pixfmtHasAlpha);
+	r->premultiplied = !!(r->info.grBit & PK_pixfmtPreMul);
+	switch (r->info.cfColorFormat)
+	{
+	case Y_ONLY:
+		r->colours = 1;
+		break;
+	case CMYK:
+		r->colours = 4;
+		break;
+	case NCOMPONENT:
+		/* three are RGB and four are CMYK, or close to it, with a profile of their own */
+		r->colours = (int)r->info.cChannel - r->alpha;
+		if (r->colours != 3 && r->colours != 4)
+			return JXR_DEC_ERR_PIXFMT;
+		break;
+	default:
+		r->colours = 3;
+	}
+	return JXR_DEC_OK;
+}
+
+/* One pixel of 8-bit samples, colours then alpha, to RGB. */
+static void pixel_to_rgb(const Reader *r, const unsigned char *s, unsigned char *to)
+{
+	unsigned int c[3], i;
+
+	switch (r->colours)
+	{
+	case 1:
+		c[0] = c[1] = c[2] = s[0];
+		break;
+	case 4:
+		/* no profile: the inks are subtracted from white, and black from all three */
+		for (i = 0; i < 3; i++)
+			c[i] = ((255u - s[i]) * (255u - s[3]) + 127) / 255;
+		break;
+	default:
+		c[0] = s[0];
+		c[1] = s[1];
+		c[2] = s[2];
+	}
+	if (r->alpha)
+	{
+		const unsigned int a = s[r->colours];
+		for (i = 0; i < 3; i++)
+		{
+			if (r->premultiplied)
+				c[i] = c[i] + 255u - a > 255u ? 255u : c[i] + 255u - a;
+			else
+				c[i] = (c[i] * a + 255u * (255u - a) + 127) / 255;
+		}
+	}
+	to[0] = (unsigned char)c[0];
+	to[1] = (unsigned char)c[1];
+	to[2] = (unsigned char)c[2];
+}
+
+/* Integers of 8 and 16 bits are read as they are, whatever their number. The
+ * other formats (fixed and floating point, packed RGB, black and white) go
+ * through jxrlib's converter, which has one target for each of them. The
+ * converter is given no file extension: with ".bmp", which JxrDecApp passes
+ * for its BMP output, it silently targets BGR instead of the RGB asked for. */
+static int reader_decode(Reader *r)
+{
+	static const PKPixelFormatGUID *const targets[] = {&GUID_PKPixelFormat24bppRGB, &GUID_PKPixelFormat32bppRGBA, &GUID_PKPixelFormat8bppGray};
+	static const int target_size[] = {3, 4, 1};
+	const BITDEPTH_BITS depth = r->info.bdBitDepth;
+	const int plain = (depth == BD_8 || depth == BD_16) && !IsEqualGUID(r->info.pGUIDPixFmt, &GUID_PKPixelFormat32bppRGBE);
+	const int samples = r->colours + r->alpha;
+	const int bgr = plain && (r->info.grBit & PK_pixfmtBGR);
+	PKFormatConverter *converter = NULL;
+	size_t pixel, stride, x, y;
+	unsigned long long bytes;
+	unsigned char s[5];
+	PKRect rect;
+	int ret = JXR_DEC_ERR_DECODE, i, step;
+	ERR err;
+
+	/* what JxrDecApp fills in before it touches the image: left at zero, the
+	 * frame would be cropped to nothing. bRGB is left as the container set
+	 * it, from the pixel format. */
+	r->decoder->WMP.wmiSCP.uAlphaMode = r->alpha ? 2 : 0;
+	r->decoder->WMP.wmiSCP.bVerbose = FALSE;
+	r->decoder->WMP.bIgnoreOverlap = FALSE;
+	r->decoder->WMP.wmiI.cfColorFormat = r->info.cfColorFormat;
+	r->decoder->WMP.wmiI.bdBitDepth = depth;
+	r->decoder->WMP.wmiI.cBitsPerUnit = r->info.cbitUnit;
+	r->decoder->WMP.wmiI.cThumbnailWidth = r->decoder->WMP.wmiI.cWidth;
+	r->decoder->WMP.wmiI.cThumbnailHeight = r->decoder->WMP.wmiI.cHeight;
+	r->decoder->WMP.wmiI.bSkipFlexbits = FALSE;
+	r->decoder->WMP.wmiI.cROILeftX = 0;
+	r->decoder->WMP.wmiI.cROITopY = 0;
+	r->decoder->WMP.wmiI.cROIWidth = r->width;
+	r->decoder->WMP.wmiI.cROIHeight = r->height;
+	r->decoder->WMP.wmiI.oOrientation = O_NONE;
+	r->decoder->WMP.wmiI.cPostProcStrength = 0;
+
+	/* the converter works in place: room for the wider of the two formats */
+	pixel = (r->info.cbitUnit + 7) / 8;
+	if (pixel < 4)
+		pixel = 4;
+	/* (and for the whole macroblocks that the decoder writes) */
+	bytes = ((unsigned long long)r->height + 16) * (((unsigned long long)r->width + 16) * pixel);
+	if (bytes > SIZE_MAX / 2)
+		return JXR_DEC_ERR_MEMORY;
+	stride = (size_t)r->width * pixel;
+	r->scratch = (unsigned char *)calloc(1, (size_t)bytes);
+	r->rgb = (unsigned char *)malloc((size_t)r->width * r->height * 3);
+	if (!r->scratch || !r->rgb)
+		return JXR_DEC_ERR_MEMORY;
+
+	rect.X = rect.Y = 0;
+	rect.Width = (I32)r->width;
+	rect.Height = (I32)r->height;
+	if (plain)
+	{
+		pixel = r->info.cbitUnit / 8;
+		step = depth == BD_16 ? 2 : 1;
+		err = r->decoder->Copy(r->decoder, &rect, r->scratch, (U32)stride);
+	}
+	else
+	{
+		for (i = 0; i < 3; i++)
+		{
+			if (PKCodecFactory_CreateFormatConverter(&converter) != WMP_errSuccess)
+				return JXR_DEC_ERR_MEMORY;
+			if (converter->Initialize(converter, r->decoder, NULL, *targets[i]) == WMP_errSuccess)
+				break;
+			converter->Release(&converter);
+			converter = NULL;
+		}
+		if (i == 3 || target_size[i] != samples)
+		{
+			ret = JXR_DEC_ERR_PIXFMT;
+			goto done;
+		}
+		pixel = (size_t)target_size[i];
+		step = 1;
+		err = converter->Copy(converter, &rect, r->scratch, (U32)stride);
+	}
+	if (err != WMP_errSuccess)
+		goto done;
+
+	for (y = 0; y < r->height; y++)
+	{
+		const unsigned char *from = r->scratch + y * stride;
+		unsigned char *to = r->rgb + y * r->width * 3;
+		for (x = 0; x < r->width; x++, from += pixel, to += 3)
+		{
+			if (step == 1)
+				memcpy(s, from, (size_t)samples);
+			else
+				for (i = 0; i < samples; i++)
+					s[i] = (unsigned char)(((from[2 * i] | from[2 * i + 1] << 8) * 255u + 32767) / 65535);
+			if (bgr)
+			{
+				const unsigned char blue = s[0];
+				s[0] = s[2];
+				s[2] = blue;
+			}
+			pixel_to_rgb(r, s, to);
+		}
+	}
+	ret = JXR_DEC_OK;
+
+done:
+	if (converter)
+		converter->Release(&converter);
+	return ret;
+}
+
+/* (what jxrlib allocated before it failed an assertion is lost: it has no
+ * owner that could be asked, and its state is not one to release from) */
+static jmp_buf assertion;
+static int reading;
+
+void jxr_assertion_failed(void)
+{
+	if (reading)
+		longjmp(assertion, 1);
+}
 
 void jxr_decode_free(unsigned char *buffer)
 {
@@ -28,130 +257,30 @@ void jxr_decode_free(unsigned char *buffer)
 int jxr_decode_rgb(const unsigned char *data, size_t size,
                    unsigned char **out, unsigned int *width, unsigned int *height)
 {
-	PKFactory *pFactory = NULL;
-	PKCodecFactory *pCodecFactory = NULL;
-	PKImageDecode *pDecoder = NULL;
-	PKFormatConverter *pConverter = NULL;
-	struct WMPStream *pStream = NULL;
-	PKPixelInfo PI;
-	PKRect rect;
-	I32 w = 0, h = 0;
-	size_t src_bytes, scratch_stride, y;
-	unsigned char *scratch = NULL, *rgb = NULL;
-	int ret = JXR_DEC_ERR_BITSTREAM;
+	static Reader r;
+	int ret;
 
-	if (PKCreateFactory(&pFactory, PK_SDK_VERSION) != WMP_errSuccess)
-		return JXR_DEC_ERR_MEMORY;
-	if (PKCreateCodecFactory(&pCodecFactory, WMP_SDK_VERSION) != WMP_errSuccess)
+	memset(&r, 0, sizeof(r));
+	if (setjmp(assertion))
+		ret = JXR_DEC_ERR_BITSTREAM;
+	else
 	{
-		ret = JXR_DEC_ERR_MEMORY;
-		goto cleanup;
+		reading = 1;
+		ret = reader_open(&r, data, size);
+		if (ret == JXR_DEC_OK)
+			ret = reader_decode(&r);
+		reader_close(&r);
 	}
-	/* the stream only borrows the caller's bytes; nothing here outlives the call */
-	if (pFactory->CreateStreamFromMemory(&pStream, (void *)data, size) != WMP_errSuccess)
+	reading = 0;
+	free(r.scratch);
+	if (ret == JXR_DEC_OK)
 	{
-		ret = JXR_DEC_ERR_MEMORY;
-		goto cleanup;
+		*out = r.rgb;
+		*width = r.width;
+		*height = r.height;
 	}
-	if (PKImageDecode_Create_WMP(&pDecoder) != WMP_errSuccess)
-	{
-		ret = JXR_DEC_ERR_MEMORY;
-		goto cleanup;
-	}
-	if (pDecoder->Initialize(pDecoder, pStream) != WMP_errSuccess)
-		goto cleanup;
-	if (pDecoder->GetSize(pDecoder, &w, &h) != WMP_errSuccess || w <= 0 || h <= 0)
-		goto cleanup;
-
-	memset(&PI, 0, sizeof(PI));
-	PI.pGUIDPixFmt = &pDecoder->guidPixFormat;
-	if (PixelFormatLookup(&PI, LOOKUP_FORWARD) != WMP_errSuccess)
-	{
-		ret = JXR_DEC_ERR_PIXFMT;
-		goto cleanup;
-	}
-
-	/* The decode parameters JxrDecApp fills in before touching the image; left
-	 * at zero they would yield a thumbnail-sized, region-of-interest-clipped
-	 * image instead of the full frame. uAlphaMode 0 makes the decoder skip the
-	 * alpha plane, which is what we want: the filter's output pid is RGB,
-	 * since an RGBA pid has no adaptation path to writegen in this build. */
-	pDecoder->WMP.wmiSCP.uAlphaMode = 0;
-	pDecoder->WMP.wmiSCP.bVerbose = FALSE;
-	pDecoder->WMP.bIgnoreOverlap = FALSE;
-	pDecoder->WMP.wmiI.cfColorFormat = PI.cfColorFormat;
-	pDecoder->WMP.wmiI.bdBitDepth = PI.bdBitDepth;
-	pDecoder->WMP.wmiI.cBitsPerUnit = PI.cbitUnit;
-	pDecoder->WMP.wmiI.bRGB = 1;
-	pDecoder->WMP.wmiI.cThumbnailWidth = pDecoder->WMP.wmiI.cWidth;
-	pDecoder->WMP.wmiI.cThumbnailHeight = pDecoder->WMP.wmiI.cHeight;
-	pDecoder->WMP.wmiI.bSkipFlexbits = FALSE;
-	pDecoder->WMP.wmiI.cROILeftX = 0;
-	pDecoder->WMP.wmiI.cROITopY = 0;
-	pDecoder->WMP.wmiI.cROIWidth = w;
-	pDecoder->WMP.wmiI.cROIHeight = h;
-	pDecoder->WMP.wmiI.oOrientation = O_NONE;
-	pDecoder->WMP.wmiI.cPostProcStrength = 0;
-
-	if (pCodecFactory->CreateFormatConverter(&pConverter) != WMP_errSuccess)
-	{
-		ret = JXR_DEC_ERR_MEMORY;
-		goto cleanup;
-	}
-	/* the extension argument only steers which conversions the converter is
-	 * willing to offer; ".bmp" is the one JxrDecApp uses for 24bpp RGB output */
-	if (pConverter->Initialize(pConverter, pDecoder, ".bmp", GUID_PKPixelFormat24bppRGB) != WMP_errSuccess)
-	{
-		ret = JXR_DEC_ERR_PIXFMT;
-		goto cleanup;
-	}
-
-	/* PKFormatConverter_Copy decodes into the caller's buffer in the *source*
-	 * pixel format and then converts it in place, so the buffer must be wide
-	 * enough for whichever of the two formats is larger - a 32bpp or 48bpp
-	 * source would overrun a buffer sized for 24bpp RGB. Decode into a scratch
-	 * buffer of that width, then lift the RGB rows out of it. */
-	src_bytes = (PI.cbitUnit + 7) / 8;
-	if (src_bytes < 3)
-		src_bytes = 3;
-	scratch_stride = (size_t)w * src_bytes;
-	scratch = (unsigned char *)malloc(scratch_stride * (size_t)h);
-	rgb = (unsigned char *)malloc((size_t)w * (size_t)h * 3);
-	if (!scratch || !rgb)
-	{
-		ret = JXR_DEC_ERR_MEMORY;
-		goto cleanup;
-	}
-
-	rect.X = 0;
-	rect.Y = 0;
-	rect.Width = w;
-	rect.Height = h;
-	if (pConverter->Copy(pConverter, &rect, scratch, (U32)scratch_stride) != WMP_errSuccess)
-	{
-		ret = JXR_DEC_ERR_DECODE;
-		goto cleanup;
-	}
-
-	for (y = 0; y < (size_t)h; y++)
-		memcpy(rgb + y * (size_t)w * 3, scratch + y * scratch_stride, (size_t)w * 3);
-
-	*out = rgb;
-	*width = (unsigned int)w;
-	*height = (unsigned int)h;
-	rgb = NULL;
-	ret = JXR_DEC_OK;
-
-cleanup:
-	free(scratch);
-	free(rgb);
-	if (pConverter)
-		pConverter->Release(&pConverter);
-	if (pDecoder)
-		pDecoder->Release(&pDecoder);
-	if (pCodecFactory)
-		pCodecFactory->Release(&pCodecFactory);
-	if (pFactory)
-		pFactory->Release(&pFactory);
+	else
+		free(r.rgb);
+	memset(&r, 0, sizeof(r));
 	return ret;
 }

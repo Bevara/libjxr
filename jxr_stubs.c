@@ -24,6 +24,8 @@
 #include <stdlib.h>
 #include <wchar.h>
 
+#include "jxr_decode.h"
+
 int puts(const char *s)
 {
 	if (s)
@@ -71,8 +73,11 @@ char *tmpnam(char *s)
 	return NULL;
 }
 
+/* jxrlib asserts on some damaged files: the picture is refused, through a
+ * longjmp back to jxr_decode_rgb, rather than the module aborted. */
 void __assert_fail(const char *expr, const char *file, unsigned int line, const char *func)
 {
+	jxr_assertion_failed();
 	fprintf(stderr, "[JXRDec] assertion failed: %s at %s:%u in %s\n",
 	        expr ? expr : "?", file ? file : "?", line, func ? func : "?");
 	abort();

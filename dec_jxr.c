@@ -106,7 +106,7 @@ static GF_Err jxrdec_process(GF_Filter *filter)
 	case JXR_DEC_ERR_MEMORY:
 		return GF_OUT_OF_MEM;
 	case JXR_DEC_ERR_PIXFMT:
-		GF_LOG(GF_LOG_ERROR, GF_LOG_CODEC, ("[JXRDec] No conversion path from this pixel format to 24bpp RGB\n"));
+		GF_LOG(GF_LOG_ERROR, GF_LOG_CODEC, ("[JXRDec] Unsupported pixel format: five colours or more, or no conversion to RGB\n"));
 		return GF_NOT_SUPPORTED;
 	case JXR_DEC_ERR_DECODE:
 		GF_LOG(GF_LOG_ERROR, GF_LOG_CODEC, ("[JXRDec] Failed to decode image data\n"));
