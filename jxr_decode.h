@@ -31,6 +31,12 @@
 int jxr_decode_rgb(const unsigned char *data, size_t size,
                    unsigned char **out, unsigned int *width, unsigned int *height);
 
+/* The samples as they are, for a filter that puts pieces of a picture together or
+ * chooses the contrast itself: comps is 1 (grey) or 3 (R, G, B), bytes 1 or 2 per
+ * sample. Other formats are refused. */
+int jxr_decode_samples(const unsigned char *data, size_t size, unsigned char **out,
+                       unsigned int *width, unsigned int *height, unsigned int *comps, unsigned int *bytes);
+
 void jxr_decode_free(unsigned char *buffer);
 
 /* To be called by the C library's assertion handler: jxrlib asserts on some

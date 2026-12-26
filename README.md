@@ -1,6 +1,12 @@
 # libjxr
 This filter decodes JPEG XR (ITU-T T.832, also known as HD Photo / Windows Media Photo) images using jxrlib.
 
+## Pieces of a larger picture
+
+A filter that opens a container of pictures (`wsi`) may send them here one by
+one, and says so with the property `RDUC` of its output: how many times the sides may be
+halved. The samples then leave with the depth of the file, as `GR16` or `RG48` for 16 bits.
+
 ## Requirements
 
 [CMake](https://cmake.org/) is used as a build system. To install it, follow

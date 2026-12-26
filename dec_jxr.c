@@ -17,14 +17,25 @@
 
 #include "jxr_decode.h"
 
+/* A picture without a file: a piece of a larger one, sent by the filter that puts
+ * them together. Its samples then stay as they are, grey or RGB, on 8 or 16 bits. */
+#define CODECID_JXR GF_4CC('J', 'X', 'R', ' ')
+/* 16-bit samples, little endian, that GPAC has no name for: grey, as dicom and
+ * openjpeg write it, and RGB */
+#define PIXEL_GREY16 GF_4CC('G', 'R', '1', '6')
+#define PIXEL_RGB48 GF_4CC('R', 'G', '4', '8')
+
 typedef struct
 {
 	GF_FilterPid *ipid, *opid;
 	Bool is_playing;
+	Bool part;
+	u32 width, height, pixfmt;
 } GF_JXRDecCtx;
 
 static GF_Err jxrdec_configure_pid(GF_Filter *filter, GF_FilterPid *pid, Bool is_remove)
 {
+	const GF_PropertyValue *p;
 	GF_JXRDecCtx *ctx = (GF_JXRDecCtx *)gf_filter_get_udta(filter);
 
 	if (is_remove)
@@ -45,6 +56,11 @@ static GF_Err jxrdec_configure_pid(GF_Filter *filter, GF_FilterPid *pid, Bool is
 
 	if (!ctx->opid)
 		ctx->opid = gf_filter_pid_new(filter);
+
+	p = gf_filter_pid_get_property(pid, GF_PROP_PID_CODECID);
+	ctx->part = p && p->value.uint == CODECID_JXR;
+	if (ctx->part)
+		gf_filter_pid_copy_properties(ctx->opid, pid);
 
 	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_STREAM_TYPE, &PROP_UINT(GF_STREAM_VISUAL));
 	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_CODECID, &PROP_UINT(GF_CODECID_RAW));
@@ -67,6 +83,43 @@ static Bool jxrdec_process_event(GF_Filter *filter, const GF_FilterEvent *evt)
 	default:
 		return GF_FALSE;
 	}
+}
+
+static GF_Err jxrdec_part(GF_JXRDecCtx *ctx, GF_FilterPacket *pck, const u8 *data, u32 size)
+{
+	unsigned char *samples = NULL;
+	unsigned int width, height, comps, bytes;
+	GF_FilterPacket *dst;
+	u8 *output;
+	u32 pixfmt;
+	int res = jxr_decode_samples(data, size, &samples, &width, &height, &comps, &bytes);
+
+	if (res != JXR_DEC_OK)
+	{
+		gf_filter_pid_drop_packet(ctx->ipid);
+		return res == JXR_DEC_ERR_MEMORY ? GF_OUT_OF_MEM : GF_NON_COMPLIANT_BITSTREAM;
+	}
+	pixfmt = comps == 1 ? (bytes == 1 ? GF_PIXEL_GREYSCALE : PIXEL_GREY16) : bytes == 1 ? GF_PIXEL_RGB : PIXEL_RGB48;
+	if (width != ctx->width || height != ctx->height || pixfmt != ctx->pixfmt)
+	{
+		ctx->width = width;
+		ctx->height = height;
+		ctx->pixfmt = pixfmt;
+		gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_WIDTH, &PROP_UINT(width));
+		gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_HEIGHT, &PROP_UINT(height));
+		gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_STRIDE, &PROP_UINT(width * comps * bytes));
+		gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_PIXFMT, &PROP_UINT(pixfmt));
+	}
+	dst = gf_filter_pck_new_alloc(ctx->opid, width * height * comps * bytes, &output);
+	if (dst)
+	{
+		memcpy(output, samples, (size_t)width * height * comps * bytes);
+		gf_filter_pck_merge_properties(pck, dst);
+		gf_filter_pck_send(dst);
+	}
+	jxr_decode_free(samples);
+	gf_filter_pid_drop_packet(ctx->ipid);
+	return dst ? GF_OK : GF_OUT_OF_MEM;
 }
 
 static GF_Err jxrdec_process(GF_Filter *filter)
@@ -95,6 +148,9 @@ static GF_Err jxrdec_process(GF_Filter *filter)
 		gf_filter_pid_drop_packet(ctx->ipid);
 		return GF_IO_ERR;
 	}
+
+	if (ctx->part)
+		return jxrdec_part(ctx, pck, data, size);
 
 	res = jxr_decode_rgb(data, size, &rgb, &width, &height);
 	gf_filter_pid_drop_packet(ctx->ipid);
@@ -147,6 +203,12 @@ static const GF_FilterCapability JXRDecCaps[] =
 		CAP_UINT(GF_CAPS_INPUT, GF_PROP_PID_STREAM_TYPE, GF_STREAM_FILE),
 		CAP_STRING(GF_CAPS_INPUT, GF_PROP_PID_FILE_EXT, "jxr|wdp|hdp|wmp"),
 		CAP_STRING(GF_CAPS_INPUT, GF_PROP_PID_MIME, "image/jxr|image/vnd.ms-photo"),
+		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_STREAM_TYPE, GF_STREAM_VISUAL),
+		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_CODECID, GF_CODECID_RAW),
+		{0},
+		CAP_UINT(GF_CAPS_INPUT, GF_PROP_PID_STREAM_TYPE, GF_STREAM_VISUAL),
+		CAP_BOOL(GF_CAPS_INPUT_EXCLUDED, GF_PROP_PID_UNFRAMED, GF_TRUE),
+		CAP_UINT(GF_CAPS_INPUT, GF_PROP_PID_CODECID, CODECID_JXR),
 		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_STREAM_TYPE, GF_STREAM_VISUAL),
 		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_CODECID, GF_CODECID_RAW),
 };

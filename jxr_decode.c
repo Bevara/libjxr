@@ -35,6 +35,7 @@ typedef struct
 	/* kept here rather than on the stack, so that an assertion that unwinds
 	 * the decoder does not lose them */
 	unsigned char *scratch, *rgb;
+	int as_is;         /* the samples stay as they are, in rgb */
 } Reader;
 
 static void reader_close(Reader *r)
@@ -174,10 +175,13 @@ static int reader_decode(Reader *r)
 		return JXR_DEC_ERR_MEMORY;
 	stride = (size_t)r->width * pixel;
 	r->scratch = (unsigned char *)calloc(1, (size_t)bytes);
-	r->rgb = (unsigned char *)malloc((size_t)r->width * r->height * 3);
-	if (!r->scratch || !r->rgb)
+	if (!r->as_is)
+		r->rgb = (unsigned char *)malloc((size_t)r->width * r->height * 3);
+	if (!r->scratch || (!r->as_is && !r->rgb))
 		return JXR_DEC_ERR_MEMORY;
 
+	if (r->as_is && (!plain || r->alpha || (r->colours != 1 && r->colours != 3) || r->info.cbitUnit != (unsigned)samples * (depth == BD_16 ? 16 : 8)))
+		return JXR_DEC_ERR_PIXFMT;
 	rect.X = rect.Y = 0;
 	rect.Width = (I32)r->width;
 	rect.Height = (I32)r->height;
@@ -209,6 +213,22 @@ static int reader_decode(Reader *r)
 	}
 	if (err != WMP_errSuccess)
 		goto done;
+	if (r->as_is)
+	{
+		/* packed in place: the lines of the decoder are longer */
+		for (y = 0; y < r->height; y++)
+			memmove(r->scratch + y * r->width * pixel, r->scratch + y * stride, r->width * pixel);
+		for (x = 0; bgr && x < (size_t)r->width * r->height; x++)
+			for (i = 0; i < step; i++)
+			{
+				unsigned char *p = r->scratch + x * pixel + i;
+				const unsigned char blue = p[0];
+				p[0] = p[2 * step];
+				p[2 * step] = blue;
+			}
+		ret = JXR_DEC_OK;
+		goto done;
+	}
 
 	for (y = 0; y < r->height; y++)
 	{
@@ -254,13 +274,13 @@ void jxr_decode_free(unsigned char *buffer)
 	free(buffer);
 }
 
-int jxr_decode_rgb(const unsigned char *data, size_t size,
-                   unsigned char **out, unsigned int *width, unsigned int *height)
+static int decode(const unsigned char *data, size_t size, int as_is, unsigned char **out, unsigned int *width, unsigned int *height, unsigned int *comps, unsigned int *bytes)
 {
 	static Reader r;
 	int ret;
 
 	memset(&r, 0, sizeof(r));
+	r.as_is = as_is;
 	if (setjmp(assertion))
 		ret = JXR_DEC_ERR_BITSTREAM;
 	else
@@ -272,9 +292,20 @@ int jxr_decode_rgb(const unsigned char *data, size_t size,
 		reader_close(&r);
 	}
 	reading = 0;
+	if (as_is)
+	{
+		unsigned char *samples = r.scratch;
+		r.scratch = r.rgb;
+		r.rgb = samples;
+	}
 	free(r.scratch);
 	if (ret == JXR_DEC_OK)
 	{
+		if (as_is)
+		{
+			*comps = (unsigned int)r.colours;
+			*bytes = r.info.bdBitDepth == BD_16 ? 2 : 1;
+		}
 		*out = r.rgb;
 		*width = r.width;
 		*height = r.height;
@@ -283,4 +314,16 @@ int jxr_decode_rgb(const unsigned char *data, size_t size,
 		free(r.rgb);
 	memset(&r, 0, sizeof(r));
 	return ret;
+}
+
+int jxr_decode_rgb(const unsigned char *data, size_t size,
+                   unsigned char **out, unsigned int *width, unsigned int *height)
+{
+	return decode(data, size, 0, out, width, height, NULL, NULL);
+}
+
+int jxr_decode_samples(const unsigned char *data, size_t size, unsigned char **out,
+                       unsigned int *width, unsigned int *height, unsigned int *comps, unsigned int *bytes)
+{
+	return decode(data, size, 1, out, width, height, comps, bytes);
 }
